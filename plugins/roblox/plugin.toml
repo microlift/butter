@@ -28,6 +28,11 @@ title = "Launch Roblox Studio"
 subtitle = "Install or update Roblox Studio if needed, and start it"
 
 [[actions]]
+id = "repair-channel"
+title = "Repair Roblox Channel"
+subtitle = "Force Roblox and Studio to LIVE, disable link and enrollment channel selection, and keep matching installed builds"
+
+[[actions]]
 id = "update"
 title = "Check for Updates"
 subtitle = "Update the installed Roblox apps to the newest version of the channel"

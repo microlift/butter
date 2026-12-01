@@ -134,6 +134,39 @@ def install_here(ctx: butter.Context) -> str:
     return setup(ctx, ctx.bottle)
 
 
+@butter.action("repair-channel")
+def repair_channel(ctx: butter.Context) -> str:
+    """Return Roblox to its public production channel without needless downloads."""
+    bottle = bottle_for(ctx, create=False)
+    found = [c for c in COMPONENTS if rbx.is_installed(bottle, c)]
+    if not found:
+        raise butter.PluginError(f"Roblox is not installed in {bottle.name}; run Set Up Roblox")
+
+    ctx.set_setting("channel", "LIVE")
+    ctx.set_setting("follow_link_channel", False)
+    ctx.set_setting("follow_enrolled_channel", False)
+    changed = sum(
+        rbx.reset_enrolled_channel(ctx, bottle, component) for component in found
+    )
+
+    results = []
+    for component in found:
+        before = rbx.record(ctx, bottle, component).get("version")
+        rbx.ensure(ctx, bottle, component, update=True, channel_override="LIVE")
+        rbx.prepare(ctx, bottle, component)
+        after = rbx.record(ctx, bottle, component).get("version")
+        if before == after:
+            results.append(f"{component.title}: kept installed build {after}")
+        else:
+            results.append(f"{component.title}: updated to {after}")
+    detail = (
+        f" Repaired {changed} channel preference file(s)."
+        if changed
+        else " No channel preference files needed changing."
+    )
+    return "Public Roblox channel restored. " + "; ".join(results) + "." + detail
+
+
 @butter.action("update")
 def update(ctx: butter.Context) -> str:
     bottle = bottle_for(ctx, create=False)

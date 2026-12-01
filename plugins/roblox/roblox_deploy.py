@@ -79,6 +79,7 @@ STUDIO = Component(
     schemes=("roblox-studio", "roblox-studio-auth"),
     fflags_setting="fflags_studio",
     categories="Development;",
+    channel_plist="com.roblox.RobloxStudioChannel.plist",
 )
 
 COMPONENTS = (PLAYER, STUDIO)
