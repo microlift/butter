@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -114,6 +115,8 @@ class Fake:
         self.settings = {}
         self.versions = {"MacPlayer": "version-1111111111111111", "MacStudio": "version-2222222222222222"}
         self.unavailable_channels = set()
+        self.forbidden_package_channels = set()
+        self.package_error_status = None
         self.offline = False
         self.downloads = []
         self.created = []
@@ -159,6 +162,11 @@ class Fake:
         if method == "http.download":
             url = params["url"]
             self.downloads.append(url)
+            for channel in self.forbidden_package_channels:
+                if f"/channel/{channel}/" in url:
+                    raise butter.PluginError("403 Forbidden")
+            if self.package_error_status:
+                raise butter.PluginError(f"HTTP Error {self.package_error_status}: request failed")
             version = url.rsplit("/", 1)[1].split("-Roblox")[0]
             app = "RobloxStudio.app" if "Studio" in url else "RobloxPlayer.app"
             Path(params["dest"]).parent.mkdir(parents=True, exist_ok=True)
@@ -303,10 +311,10 @@ class PluginTests(unittest.TestCase):
         butter._actions["reinstall"](self.ctx("reinstall", channel="Private"))
         self.assertTrue(self.fake.downloads[-1].startswith("https://setup.rbxcdn.com/mac/"))
 
-    def enroll(self, bottle_id, channel, user="me"):
+    def enroll(self, bottle_id, channel, user="me", component=deploy.PLAYER):
         prefs = Path(self.fake.bottles[bottle_id]["drive"]) / "Users" / user / "Library" / "Preferences"
         prefs.mkdir(parents=True, exist_ok=True)
-        (prefs / "com.roblox.RobloxPlayerChannel.plist").write_bytes(
+        (prefs / component.channel_plist).write_bytes(
             plistlib.dumps({"www.roblox.com": channel})
         )
 
@@ -333,17 +341,178 @@ class PluginTests(unittest.TestCase):
         butter._actions["player"](self.ctx("player"))
         self.assertEqual(len(self.fake.downloads), count, "up to date on the enrolled channel")
 
-        # A channel in the settings wins, and the enrolled one can be ignored.
-        butter._actions["player"](self.ctx("player", channel="zother"))
-        self.assertIn("/channel/zother/", self.fake.downloads[-1])
+        # A configured channel wins over enrollment. The channel advertises
+        # the same build, so the installer should update its record without
+        # downloading the package again.
+        self.fake.settings["channel"] = "zother"
+        count = len(self.fake.downloads)
+        ctx = self.ctx("player")
+        butter._actions["player"](ctx)
+        self.assertEqual(len(self.fake.downloads), count, "same build should not be downloaded again")
+        entry = rbx.record(ctx, plugin.bottle_for(ctx), deploy.PLAYER)
+        self.assertEqual(entry["channel"], "zother")
+
+        # With enrollment following disabled and the configured channel reset
+        # to LIVE, the public production channel wins.
+        self.fake.settings["channel"] = "LIVE"
         butter._actions["player"](self.ctx("player", follow_enrolled_channel=False))
         self.assertTrue(self.fake.downloads[-1].startswith("https://setup.rbxcdn.com/mac/"))
 
         # Back to production: back to LIVE.
         self.enroll("rb", "production")
-        butter._actions["player"](self.ctx("player", channel="zother"))
+        self.fake.settings["channel"] = "LIVE"
         butter._actions["player"](self.ctx("player"))
         self.assertTrue(self.fake.downloads[-1].startswith("https://setup.rbxcdn.com/mac/"))
+
+    def test_package_403_falls_back_to_live(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.fake.settings["bottle"] = "rb"
+        self.enroll("rb", "zv6probingcontrol")
+        self.fake.forbidden_package_channels.add("zv6probingcontrol")
+
+        butter._actions["player"](self.ctx("player"))
+
+        self.assertIn("/channel/zv6probingcontrol/", self.fake.downloads[0])
+        self.assertTrue(self.fake.downloads[-1].startswith("https://setup.rbxcdn.com/mac/"))
+        ctx = self.ctx("player")
+        entry = rbx.record(ctx, plugin.bottle_for(ctx), deploy.PLAYER)
+        self.assertEqual(entry["channel"], "LIVE")
+
+    def test_studio_package_403_falls_back_to_live(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.fake.settings["bottle"] = "rb"
+        self.enroll("rb", "zv6probingcontrol", component=deploy.STUDIO)
+        self.fake.forbidden_package_channels.add("zv6probingcontrol")
+
+        butter._actions["studio"](self.ctx("studio"))
+
+        self.assertIn("/channel/zv6probingcontrol/", self.fake.downloads[0])
+        self.assertTrue(self.fake.downloads[-1].startswith("https://setup.rbxcdn.com/mac/"))
+        self.assertIn("RobloxStudioApp.zip", self.fake.downloads[-1])
+        ctx = self.ctx("studio")
+        entry = rbx.record(ctx, plugin.bottle_for(ctx), deploy.STUDIO)
+        self.assertEqual(entry["channel"], "LIVE")
+
+    def test_other_package_http_errors_are_not_retried(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.fake.settings["bottle"] = "rb"
+        self.enroll("rb", "zv6probingcontrol")
+        self.fake.package_error_status = 500
+
+        with self.assertRaisesRegex(butter.PluginError, "500"):
+            butter._actions["player"](self.ctx("player"))
+
+        self.assertEqual(len(self.fake.downloads), 1)
+
+    def test_repair_channel_resets_player_and_studio(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.fake.settings["bottle"] = "rb"
+        self.enroll("rb", "zv6probingcontrol")
+        self.enroll("rb", "zv6probingcontrol", component=deploy.STUDIO)
+        butter._actions["player"](self.ctx("player"))
+        butter._actions["studio"](self.ctx("studio"))
+
+        message = butter._actions["repair-channel"](self.ctx("repair-channel"))
+
+        prefs = Path(self.fake.bottles["rb"]["drive"]) / "Users" / "me" / "Library" / "Preferences"
+        for component in (deploy.PLAYER, deploy.STUDIO):
+            self.assertEqual(
+                deploy.plist_channel((prefs / component.channel_plist).read_bytes()),
+                "LIVE",
+            )
+            ctx = self.ctx("repair-channel")
+            entry = rbx.record(ctx, plugin.bottle_for(ctx), component)
+            self.assertEqual(entry["channel"], "LIVE")
+        self.assertIn("Repaired 2 channel preference file(s)", message)
+
+    def test_studio_channel_repair_updates_all_guest_users(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.enroll("rb", "zbeta", user="first", component=deploy.STUDIO)
+        self.enroll("rb", "zcanary", user="second", component=deploy.STUDIO)
+        bottle = plugin.bottle_for(self.ctx("repair-channel"))
+
+        changed = rbx.reset_enrolled_channel(self.ctx("repair-channel"), bottle, deploy.STUDIO)
+
+        self.assertEqual(changed, 2)
+        for user in ("first", "second"):
+            prefs = (
+                Path(self.fake.bottles["rb"]["drive"])
+                / "Users" / user / "Library" / "Preferences"
+                / deploy.STUDIO.channel_plist
+            )
+            self.assertEqual(deploy.plist_channel(prefs.read_bytes()), "LIVE")
+
+    def test_malformed_channel_preference_is_reported(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.enroll("rb", "zbeta", component=deploy.STUDIO)
+        plist = (
+            Path(self.fake.bottles["rb"]["drive"])
+            / "Users" / "me" / "Library" / "Preferences"
+            / deploy.STUDIO.channel_plist
+        )
+        plist.write_bytes(b"not a plist")
+
+        with self.assertRaisesRegex(butter.PluginError, "Could not repair"):
+            ctx = self.ctx("repair-channel")
+            rbx.reset_enrolled_channel(ctx, plugin.bottle_for(ctx), deploy.STUDIO)
+        self.assertEqual(plist.read_bytes(), b"not a plist")
+
+    def test_failed_channel_preference_replace_preserves_original(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.enroll("rb", "zv6probingcontrol", component=deploy.STUDIO)
+        plist = (
+            Path(self.fake.bottles["rb"]["drive"])
+            / "Users" / "me" / "Library" / "Preferences"
+            / deploy.STUDIO.channel_plist
+        )
+        original = plist.read_bytes()
+        ctx = self.ctx("repair-channel")
+
+        with mock.patch.object(rbx.os, "replace", side_effect=OSError("read-only")):
+            with self.assertRaises(butter.PluginError):
+                rbx.reset_enrolled_channel(ctx, plugin.bottle_for(ctx), deploy.STUDIO)
+
+        self.assertEqual(plist.read_bytes(), original)
+        self.assertEqual(list(plist.parent.glob("*.butter-tmp")), [])
+
+    def test_repair_channel_reuses_same_build(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.fake.settings["bottle"] = "rb"
+        self.enroll("rb", "zv6probingcontrol")
+        butter._actions["player"](self.ctx("player"))
+        self.assertIn("/channel/zv6probingcontrol/", self.fake.downloads[-1])
+
+        # The public channel now advertises the exact build already installed.
+        self.fake.versions["MacPlayer"] = "version-5555555555555555"
+        count = len(self.fake.downloads)
+        ctx = self.ctx("repair-channel", channel="zother", follow_link_channel=True)
+        message = butter._actions["repair-channel"](ctx)
+
+        self.assertEqual(len(self.fake.downloads), count, "same build should be retained")
+        prefs = next((Path(self.fake.bottles["rb"]["drive"]) / "Users").glob(
+            "*/Library/Preferences/com.roblox.RobloxPlayerChannel.plist"
+        ))
+        self.assertEqual(deploy.plist_channel(prefs.read_bytes()), "LIVE")
+        entry = rbx.record(ctx, plugin.bottle_for(ctx), deploy.PLAYER)
+        self.assertEqual(entry["channel"], "LIVE")
+        self.assertIn("kept installed build version-5555555555555555", message)
+        self.assertEqual(self.fake.settings["channel"], "LIVE")
+        self.assertFalse(self.fake.settings["follow_link_channel"])
+        self.assertFalse(self.fake.settings["follow_enrolled_channel"])
+
+    def test_repair_channel_updates_when_live_build_differs(self):
+        self.fake.add_bottle("rb", "Roblox")
+        self.fake.settings["bottle"] = "rb"
+        self.enroll("rb", "zv6probingcontrol")
+        butter._actions["player"](self.ctx("player"))
+        count = len(self.fake.downloads)
+        self.fake.versions["MacPlayer"] = "version-6666666666666666"
+
+        message = butter._actions["repair-channel"](self.ctx("repair-channel"))
+
+        self.assertEqual(len(self.fake.downloads), count + 1)
+        self.assertTrue(self.fake.downloads[-1].startswith("https://setup.rbxcdn.com/mac/"))
+        self.assertIn("updated to version-6666666666666666", message)
 
     def test_installer_is_removed(self):
         self.fake.add_bottle("rb", "Roblox")

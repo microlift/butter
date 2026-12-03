@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import json
 import os
+import plistlib
+import re
 import shutil
 import time
 from pathlib import Path
@@ -111,6 +113,46 @@ def enrolled_channel(ctx: butter.Context, bottle: butter.Bottle, component: Comp
     return None
 
 
+def reset_enrolled_channel(
+    ctx: butter.Context, bottle: butter.Bottle, component: Component
+) -> int:
+    """Reset every existing guest user's Roblox channel preference to LIVE.
+
+    Roblox calls the public channel ``production`` in its preference plist,
+    while this plugin calls the corresponding CDN deployment ``LIVE``.
+    Existing plist keys and each file's XML/binary format are preserved.
+    """
+    changed = 0
+    for plist in channel_plists(bottle, component):
+        try:
+            original = plist.read_bytes()
+            values = plistlib.loads(original)
+        except (OSError, plistlib.InvalidFileException, ValueError) as e:
+            raise butter.PluginError(
+                f"Could not repair Roblox channel preference {plist}: {e}"
+            ) from None
+        if not isinstance(values, dict):
+            raise butter.PluginError(
+                f"Could not repair Roblox channel preference {plist}: expected a dictionary"
+            )
+        if values.get("www.roblox.com") == "production":
+            continue
+        values["www.roblox.com"] = "production"
+        fmt = plistlib.FMT_BINARY if original.startswith(b"bplist") else plistlib.FMT_XML
+        mode = plist.stat().st_mode
+        temporary = plist.with_name(plist.name + ".butter-tmp")
+        try:
+            temporary.write_bytes(plistlib.dumps(values, fmt=fmt))
+            os.chmod(temporary, mode)
+            os.replace(temporary, plist)
+        except OSError as e:
+            temporary.unlink(missing_ok=True)
+            raise butter.PluginError(f"Could not write Roblox channel preference {plist}: {e}") from None
+        changed += 1
+        ctx.log(f"Reset {component.title} channel preference for {plist.parent.parent.parent.name}")
+    return changed
+
+
 def channel_of(
     ctx: butter.Context, bottle: butter.Bottle, component: Component, links=()
 ) -> str:
@@ -179,6 +221,23 @@ def _newest(ctx: butter.Context, component: Component, channel: str) -> str:
 # --- Installing ---
 
 
+def is_http_403(error: BaseException) -> bool:
+    """Whether a Butter/network exception explicitly reports HTTP 403."""
+    response = getattr(error, "response", None)
+    for value in (
+        getattr(error, "status_code", None),
+        getattr(error, "status", None),
+        getattr(response, "status_code", None),
+        getattr(response, "status", None),
+    ):
+        try:
+            if int(value) == 403:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return re.search(r"\b403\b", str(error)) is not None
+
+
 def ensure(
     ctx: butter.Context,
     bottle: butter.Bottle,
@@ -186,6 +245,7 @@ def ensure(
     links=(),
     update: bool = True,
     force: bool = False,
+    channel_override: Optional[str] = None,
 ) -> Path:
     """Make sure ``component`` is installed in ``bottle``, updating it if
     ``update`` and reinstalling it if ``force``. Returns the app's path."""
@@ -193,7 +253,7 @@ def ensure(
     installed = is_installed(bottle, component)
     if installed and not update and not force:
         return app
-    channel = channel_of(ctx, bottle, component, links)
+    channel = channel_override or channel_of(ctx, bottle, component, links)
     arch = arch_of(ctx, bottle)
     pinned = pinned_version(ctx)
     if pinned:
@@ -208,16 +268,33 @@ def ensure(
                 return app
             raise
     current = record(ctx, bottle, component)
-    if (
-        installed
-        and not force
-        and current.get("version") == version
-        and current.get("channel", channel) == channel
-        and current.get("arch") == arch
-    ):
-        ctx.log(f"{component.title} {version} is up to date")
+    if installed and not force and current.get("version") == version and current.get("arch") == arch:
+        # A Roblox version identifier names the build, not the channel. If
+        # the exact same build is already installed, changing channels only
+        # requires correcting our metadata; downloading it again is wasteful.
+        if current.get("channel", channel) != channel:
+            current = dict(current)
+            current["channel"] = channel
+            save_record(ctx, bottle, component, current)
+            ctx.log(f"Re-associated {component.title} {version} with the {channel} channel; no download needed")
+        else:
+            ctx.log(f"{component.title} {version} is up to date")
         return app
-    install(ctx, bottle, component, version, channel, arch)
+    try:
+        install(ctx, bottle, component, version, channel, arch)
+    except butter.PluginError as e:
+        # Some enrolled channels expose version metadata but deny access to
+        # the actual package. Recover only from an explicit HTTP 403; other
+        # download failures should remain visible to the user.
+        if channel == LIVE or not is_http_403(e):
+            raise
+        ctx.log(
+            f"The {channel} package is not available (HTTP 403); "
+            "using the public LIVE build"
+        )
+        if not pinned:
+            version = _newest(ctx, component, LIVE)
+        install(ctx, bottle, component, version, LIVE, arch)
     return app
 
 
