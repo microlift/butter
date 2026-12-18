@@ -348,7 +348,7 @@ impl Sessions {
         }
 
         let (ours, theirs) = UnixStream::pair()?;
-        let mut keeper = Command::new("/proc/self/exe");
+        let mut keeper = Command::new(std::env::current_exe()?);
         keeper
             .arg0("butter")
             .args(supervisor::arguments(&log_path, command.get_program()))
@@ -504,11 +504,7 @@ impl Sessions {
                     continue;
                 };
                 let running = record.program.is_some_and(procs::is_alive);
-                // The terminal the program was given is still its stdin.
-                let pts = record
-                    .program
-                    .and_then(|p| std::fs::read_link(format!("/proc/{}/fd/0", p.pid)).ok())
-                    .filter(|p| p.starts_with("/dev/pts"));
+                let pts = record.program.and_then(|p| procs::terminal(p.pid));
                 logs.insert(record.log.clone());
                 let session = Rc::new(Session {
                     id: self.next_id(),

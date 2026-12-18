@@ -4,7 +4,9 @@
 //!
 //! - is a child subreaper, so everything the program starts stays below it,
 //!   even daemons that detach, such as Rosemary's process server. Butter finds
-//!   a bottle's processes by walking down from its keepers, never by name;
+//!   a bottle's processes by walking down from its keepers, never by name.
+//!   macOS has no subreapers: there, what detaches falls to launchd and
+//!   drops out of the tree;
 //! - gives the program a pseudo-terminal of its own. The program sees an
 //!   ordinary terminal, while the keeper relays what it writes to Butter (on
 //!   the keeper's stdout) and to a log file, and Butter's input (the keeper's
@@ -126,7 +128,10 @@ pub fn main(args: Vec<OsString>) -> i32 {
     };
 
     // SAFETY: plain syscall.
-    unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+    };
 
     let (master, slave, pts) = match open_pty() {
         Ok(pty) => pty,
@@ -350,11 +355,14 @@ fn exit_code(status: i32) -> i32 {
     }
 }
 
+/// Room for a terminal's path, such as `/dev/pts/12` or `/dev/ttys003`.
+const TTY_NAME_MAX: usize = 128;
+
 /// A new pseudo-terminal: its master, its slave, and the slave's path.
 fn open_pty() -> io::Result<(File, OwnedFd, String)> {
     let mut master: RawFd = -1;
     let mut slave: RawFd = -1;
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 24,
         ws_col: 80,
         ws_xpixel: 0,
@@ -366,8 +374,8 @@ fn open_pty() -> io::Result<(File, OwnedFd, String)> {
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            &size,
+            std::ptr::null_mut(),
+            &mut size,
         )
     };
     if result < 0 {
@@ -377,7 +385,14 @@ fn open_pty() -> io::Result<(File, OwnedFd, String)> {
     let (master, slave) = unsafe { (File::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     set_cloexec(master.as_raw_fd());
     set_cloexec(slave.as_raw_fd());
-    let path = std::fs::read_link(format!("/proc/self/fd/{}", slave.as_raw_fd()))?;
+    let mut name = [0 as libc::c_char; TTY_NAME_MAX];
+    // SAFETY: the buffer holds TTY_NAME_MAX bytes.
+    let error = unsafe { libc::ttyname_r(slave.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+    if error != 0 {
+        return Err(io::Error::from_raw_os_error(error));
+    }
+    // SAFETY: ttyname_r terminated the name.
+    let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
     Ok((master, slave, path.to_string_lossy().into_owned()))
 }
 

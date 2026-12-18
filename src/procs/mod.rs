@@ -1,21 +1,34 @@
-//! What `/proc` says about processes, and signalling them without hitting a
-//! stranger that reused a pid.
+//! What the system says about processes, and signalling them without hitting
+//! a stranger that reused a pid. Linux reads `/proc`; macOS asks libproc.
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::path::Path;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::pids;
+#[cfg(target_os = "linux")]
+pub use linux::{cmdline, send, stat, terminal, uses_terminal};
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::pids;
+#[cfg(target_os = "macos")]
+pub use macos::{cmdline, send, stat, terminal, uses_terminal};
 
 /// A process, told apart from any later one with the same pid by when it
 /// started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Id {
     pub pid: i32,
-    /// Field 22 of `/proc/PID/stat`: clock ticks after boot.
+    /// When it started, in a unit that depends on the system. Only ever
+    /// compared with another start time read on the same machine.
     pub start: u64,
 }
 
-/// The fields of `/proc/PID/stat` Butter uses.
+/// What Butter needs to know about a process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stat {
     pub pid: i32,
@@ -34,28 +47,6 @@ impl Stat {
     }
 }
 
-/// Parse a `/proc/PID/stat` line. The command name is in parentheses and may
-/// itself contain spaces and parentheses, so fields are counted from the last `)`.
-pub fn parse_stat(text: &str) -> Option<Stat> {
-    let open = text.find('(')?;
-    let close = text.rfind(')')?;
-    let pid = text[..open].trim().parse().ok()?;
-    let comm = text.get(open + 1..close)?.to_string();
-    // Fields from the third (state) on.
-    let rest: Vec<&str> = text.get(close + 1..)?.split_whitespace().collect();
-    Some(Stat {
-        pid,
-        comm,
-        state: rest.first()?.chars().next()?,
-        ppid: rest.get(1)?.parse().ok()?,
-        start: rest.get(19)?.parse().ok()?,
-    })
-}
-
-pub fn stat(pid: i32) -> Option<Stat> {
-    parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
-}
-
 /// Whether `id` is still the process it was.
 pub fn is_alive(id: Id) -> bool {
     stat(id.pid).is_some_and(|s| s.start == id.start && s.state != 'Z')
@@ -63,12 +54,8 @@ pub fn is_alive(id: Id) -> bool {
 
 /// Every process this user can see, by pid.
 pub fn table() -> HashMap<i32, Stat> {
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return HashMap::new();
-    };
-    entries
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+    pids()
+        .into_iter()
         .filter_map(stat)
         .map(|s| (s.pid, s))
         .collect()
@@ -103,24 +90,17 @@ pub fn descendants(table: &HashMap<i32, Stat>, root: i32) -> Vec<(Stat, usize)> 
     found
 }
 
-/// A process's arguments, empty for kernel threads and the dead.
-pub fn cmdline(pid: i32) -> Vec<String> {
-    std::fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|bytes| {
-            bytes
-                .split(|b| *b == 0)
-                .filter(|a| !a.is_empty())
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Whether the process reads or writes the terminal at `pts`.
-pub fn uses_terminal(pid: i32, pts: &Path) -> bool {
-    (0..3).any(|fd| {
-        std::fs::read_link(format!("/proc/{pid}/fd/{fd}")).is_ok_and(|target| target == pts)
-    })
+/// Check that `id` is still alive, then signal it, accepting the small race
+/// between the two. Used where the system cannot pin a process first.
+fn check_and_kill(id: Id, signal: i32) -> io::Result<()> {
+    if !is_alive(id) {
+        return Err(io::Error::from_raw_os_error(libc::ESRCH));
+    }
+    // SAFETY: plain syscall.
+    match unsafe { libc::kill(id.pid, signal) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 pub fn state_label(state: char) -> &'static str {
@@ -132,51 +112,6 @@ pub fn state_label(state: char) -> &'static str {
         't' => "Being Traced",
         'Z' | 'X' => "Exited",
         _ => "Unknown",
-    }
-}
-
-/// Send `signal` to `id`, unless its pid now belongs to someone else.
-///
-/// A pidfd pins the process first, so checking its start time afterwards
-/// proves the signal reaches the process that was listed.
-pub fn send(id: Id, signal: i32) -> io::Result<()> {
-    // SAFETY: plain syscalls; the descriptor is owned right away.
-    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, id.pid, 0) };
-    if raw < 0 {
-        let error = io::Error::last_os_error();
-        if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
-            return Err(error);
-        }
-        // Kernels before 5.3, or a sandbox that forbids pidfds: check, then
-        // signal, and accept the small race.
-        if !is_alive(id) {
-            return Err(io::Error::from_raw_os_error(libc::ESRCH));
-        }
-        // SAFETY: plain syscall.
-        return match unsafe { libc::kill(id.pid, signal) } {
-            0 => Ok(()),
-            _ => Err(io::Error::last_os_error()),
-        };
-    }
-    // SAFETY: pidfd_open returned a new descriptor we now own.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(raw as i32) };
-    if stat(id.pid).is_none_or(|s| s.start != id.start) {
-        return Err(io::Error::from_raw_os_error(libc::ESRCH));
-    }
-    use std::os::fd::AsRawFd;
-    // SAFETY: plain syscall on a descriptor we own.
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_pidfd_send_signal,
-            pidfd.as_raw_fd(),
-            signal,
-            std::ptr::null::<libc::siginfo_t>(),
-            0,
-        )
-    };
-    match result {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
     }
 }
 
@@ -211,18 +146,6 @@ pub fn signal_name(signal: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_awkward_names() {
-        let line = "4242 (my (odd) prog) S 17 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 3 0 98765 1000 50 18446744073709551615";
-        let stat = parse_stat(line).unwrap();
-        assert_eq!(stat.pid, 4242);
-        assert_eq!(stat.comm, "my (odd) prog");
-        assert_eq!(stat.state, 'S');
-        assert_eq!(stat.ppid, 17);
-        assert_eq!(stat.start, 98765);
-        assert!(parse_stat("garbage").is_none());
-    }
 
     #[test]
     fn reads_this_process() {
