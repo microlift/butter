@@ -172,3 +172,64 @@ jobs:
           files: dist/*
           fail_on_unmatched_files: true
           generate_release_notes: true
+
+  # Publishes the released bundles as a Flatpak repository on GitHub Pages,
+  # so `flatpak update` picks up new releases. Pages must be set to deploy
+  # from GitHub Actions, and the FLATPAK_GPG_PRIVATE_KEY secret must hold
+  # an unprotected signing key; see docs/flatpak.md.
+  pages:
+    name: flatpak repository
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Install Flatpak tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends flatpak ostree
+
+      - name: Import signing key
+        id: key
+        env:
+          FLATPAK_GPG_PRIVATE_KEY: ${{ secrets.FLATPAK_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$FLATPAK_GPG_PRIVATE_KEY" ]; then
+            echo "::error::the FLATPAK_GPG_PRIVATE_KEY secret is not set"
+            exit 1
+          fi
+          printf '%s\n' "$FLATPAK_GPG_PRIVATE_KEY" | gpg --batch --import
+          id=$(gpg --list-secret-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')
+          echo "id=${id}" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Pages
+        id: configure
+        uses: actions/configure-pages@v5
+
+      - name: Build repository
+        run: |
+          build-aux/flatpak-repo.sh site '${{ steps.configure.outputs.base_url }}' \
+            '${{ steps.key.outputs.id }}' dist/*.flatpak
+
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+      - name: Deploy
+        id: deploy
+        uses: actions/deploy-pages@v4

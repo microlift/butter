@@ -38,8 +38,24 @@ OpenGL or Vulkan driver, or you can compile runners on your computer.
 
 ### Flatpak
 
-Each [release](https://github.com/microlift/butter/releases) has a
-`Butter-<version>-x86_64.flatpak` bundle. Download it and install it:
+Install Butter from its Flatpak repository, so `flatpak update` keeps it up
+to date:
+
+```sh
+flatpak install --user https://microlift.github.io/butter/io.github.microlift.butter.flatpakref
+flatpak run io.github.microlift.butter
+```
+
+Or add the repository first and install from it by name:
+
+```sh
+flatpak remote-add --user --if-not-exists butter https://microlift.github.io/butter/butter.flatpakrepo
+flatpak install --user butter io.github.microlift.butter
+```
+
+Each [release](https://github.com/microlift/butter/releases) also has a
+`Butter-<version>-x86_64.flatpak` bundle. A bundle does not update itself.
+Download it and install it:
 
 ```sh
 flatpak install --user Butter-<version>-x86_64.flatpak

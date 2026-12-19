@@ -53,3 +53,39 @@ Permission preferences are kept in `$XDG_CONFIG_HOME/butter/permissions.toml`, o
 entry per onboarding step, with the permissions that step asked for. If a
 later version needs different permissions for a feature, Butter asks about
 it again and offers to remove what is no longer needed.
+
+## Flatpak repository
+
+After a release is published, the workflow also publishes its bundles as a
+signed Flatpak repository on GitHub Pages, at
+<https://microlift.github.io/butter/>. It serves:
+
+- `repo/`, the repository itself
+- `butter.flatpakrepo`, to add it with `flatpak remote-add`
+- `io.github.microlift.butter.flatpakref`, to install Butter in one step
+
+`build-aux/flatpak-repo.sh` builds the repository from the bundles. Pages
+keeps nothing between deploys, so each release replaces the repository with
+one that holds only that release. Clients update to it as usual.
+
+To set this up once:
+
+1. Under **Settings -> Pages**, set **Source** to **GitHub Actions**.
+2. Make a signing key without a passphrase, and keep a copy somewhere safe.
+   Users pin this key when they add the repository, so changing it later
+   breaks their updates.
+
+   ```sh
+   gpg --batch --passphrase '' --quick-gen-key 'Butter Flatpak <you@example.com>' ed25519 sign never
+   gpg --armor --export-secret-keys 'Butter Flatpak'
+   ```
+
+3. Save the exported key as the repository secret
+   `FLATPAK_GPG_PRIVATE_KEY`.
+
+To build the repository by hand from downloaded bundles (`ostree` and the key
+must be installed):
+
+```sh
+build-aux/flatpak-repo.sh site https://example.com/butter <key-id> Butter-*.flatpak
+```
