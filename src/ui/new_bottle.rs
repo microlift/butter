@@ -3,11 +3,20 @@
 use adw::prelude::*;
 use gtk::glib;
 
-use crate::bottle::{self, Arch, Config, SystemFiles};
+use crate::bottle::{self, Arch, Bottle, Config, SystemFiles};
 use crate::runner;
 use crate::ui::{self, task, window::Window};
 
 pub fn present(window: &Window) {
+    let shown = window.clone();
+    present_with(window, "", move |bottle| shown.show_bottle(bottle));
+}
+
+/// Ask for a new bottle, its name starting as `name`. `on_ready` gets the
+/// bottle once its prefix is made.
+pub fn present_with(window: &Window, name: &str, on_ready: impl Fn(Bottle) + 'static) {
+    let suggested = name;
+    let on_ready = std::rc::Rc::new(on_ready);
     let runners = runner::installed();
     if runners.is_empty() {
         let window = window.clone();
@@ -45,14 +54,18 @@ pub fn present(window: &Window) {
     let arch_labels: Vec<&str> = Arch::ALL.iter().map(|a| a.label()).collect();
     let arch = ui::combo_row(
         "Prefix Architecture",
-        Some("Not usually necessary to override. Only for x86-64 applications that assume a fully x86-64 Darwin rootfs."),
+        Some(
+            "Not usually necessary to override. Only for x86-64 applications that assume a fully x86-64 Darwin rootfs.",
+        ),
         &arch_labels,
         0,
     );
     let policy_labels: Vec<&str> = SystemFiles::ALL.iter().map(|p| p.label()).collect();
     let policy = ui::combo_row(
         "File Integrity",
-        Some("Determines if Rosemary will attempt to restore damaged system files on its own if an app modifies them on accident"),
+        Some(
+            "Determines if Rosemary will attempt to restore damaged system files on its own if an app modifies them on accident",
+        ),
         &policy_labels,
         0,
     );
@@ -114,6 +127,7 @@ pub fn present(window: &Window) {
             }
         }
     });
+    name.set_text(suggested);
     name.connect_entry_activated({
         let create = create.clone();
         move |_| {
@@ -141,12 +155,13 @@ pub fn present(window: &Window) {
             let with_base = base.is_active();
             dialog.close();
             let window = window.clone();
+            let on_ready = on_ready.clone();
             glib::spawn_future_local(async move {
                 match bottle::create(config) {
                     Ok(bottle) => {
                         window.refresh();
                         if create_prefix(&window, &bottle, with_base).await {
-                            window.show_bottle(bottle);
+                            on_ready(bottle);
                         }
                     }
                     Err(e) => window.error(format!("Could not create the bottle: {e}")),

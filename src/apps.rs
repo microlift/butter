@@ -112,6 +112,18 @@ pub fn read(bundle: &Path) -> App {
     app
 }
 
+/// The program a bundle runs: `CFBundleExecutable` in `Contents/MacOS`, or
+/// the file named after the bundle when `Info.plist` says nothing.
+pub fn executable(bundle: &Path) -> Option<PathBuf> {
+    let contents = bundle.join("Contents");
+    let named = find(&contents, "Info.plist")
+        .and_then(|path| Value::from_file(path).ok())
+        .and_then(Value::into_dictionary)
+        .and_then(|info| string(&info, "CFBundleExecutable"));
+    let name = named.or_else(|| Some(bundle.file_stem()?.to_string_lossy().into_owned()))?;
+    find(&contents.join("MacOS"), &name).filter(|p| p.is_file())
+}
+
 /// The applications installed under `dir`: bundles in it, and in the folders
 /// inside it (such as `Utilities`), sorted by name.
 pub fn scan(dir: &Path) -> Vec<App> {

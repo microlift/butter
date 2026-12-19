@@ -83,6 +83,17 @@ impl Paths {
         self.cache.join("icons")
     }
 
+    /// Art of Steam games that Steam had not cached, from Steam's servers.
+    pub fn steam_art(&self) -> PathBuf {
+        self.cache.join("steam-art")
+    }
+
+    /// The Library: how each Steam game is run, and the logs and records
+    /// of the games run without a bottle.
+    pub fn library(&self) -> PathBuf {
+        self.data.join("library")
+    }
+
     /// Shortcuts Butter wrote itself, where the Dynamic Launcher portal is
     /// missing.
     pub fn shortcut_icons(&self) -> PathBuf {

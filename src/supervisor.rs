@@ -75,24 +75,40 @@ pub fn resize_message(rows: u16, columns: u16) -> String {
     format!("resize {rows} {columns}\n")
 }
 
-/// The arguments that start a keeper for `program`.
-pub fn arguments(log: &std::path::Path, program: &std::ffi::OsStr) -> Vec<OsString> {
-    vec![
-        FLAG.into(),
-        "--log".into(),
-        log.into(),
-        "--".into(),
-        program.into(),
-    ]
+/// The arguments that start a keeper for `program`. Only the program is
+/// given `env`: variables such as `DYLD_INSERT_LIBRARIES` would otherwise
+/// load into the keeper too.
+pub fn arguments(
+    log: &std::path::Path,
+    env: &[(OsString, OsString)],
+    program: &std::ffi::OsStr,
+) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![FLAG.into(), "--log".into(), log.into()];
+    for (name, value) in env {
+        let mut pair = name.clone();
+        pair.push("=");
+        pair.push(value);
+        args.extend(["--env".into(), pair]);
+    }
+    args.extend(["--".into(), program.into()]);
+    args
 }
 
 /// Run as the keeper; `args` are the ones after [`FLAG`]. Returns the exit code.
 pub fn main(args: Vec<OsString>) -> i32 {
     let mut args = args.into_iter();
     let mut log = None;
+    let mut env = Vec::new();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--log") => log = args.next(),
+            Some("--env") => match args.next().as_deref().and_then(split_pair) {
+                Some(pair) => env.push(pair),
+                None => {
+                    eprintln!("butter --supervise: --env takes NAME=VALUE");
+                    return 2;
+                }
+            },
             Some("--") => break,
             _ => {
                 eprintln!("butter --supervise: unexpected {arg:?}");
@@ -154,7 +170,7 @@ pub fn main(args: Vec<OsString>) -> i32 {
     };
 
     let mut command = Command::new(&program);
-    command.args(&rest);
+    command.args(&rest).envs(env);
     let streams =
         (|| -> io::Result<_> { Ok((slave.try_clone()?, slave.try_clone()?, slave.try_clone()?)) })(
         );
@@ -355,6 +371,17 @@ fn exit_code(status: i32) -> i32 {
     }
 }
 
+/// `NAME=VALUE`, split at the first `=`.
+fn split_pair(pair: &std::ffi::OsStr) -> Option<(OsString, OsString)> {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = pair.as_bytes();
+    let at = bytes.iter().position(|b| *b == b'=').filter(|at| *at > 0)?;
+    Some((
+        std::ffi::OsStr::from_bytes(&bytes[..at]).into(),
+        std::ffi::OsStr::from_bytes(&bytes[at + 1..]).into(),
+    ))
+}
+
 /// Room for a terminal's path, such as `/dev/pts/12` or `/dev/ttys003`.
 const TTY_NAME_MAX: usize = 128;
 
@@ -430,6 +457,29 @@ pub fn set_nonblocking(fd: RawFd) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passes_variables_to_the_program_alone() {
+        let env = [("DYLD_INSERT_LIBRARIES".into(), "/a=b.dylib".into())];
+        let args = arguments(std::path::Path::new("/log"), &env, "game".as_ref());
+        assert_eq!(
+            args,
+            [
+                FLAG,
+                "--log",
+                "/log",
+                "--env",
+                "DYLD_INSERT_LIBRARIES=/a=b.dylib",
+                "--",
+                "game"
+            ]
+        );
+        assert_eq!(
+            split_pair("DYLD_INSERT_LIBRARIES=/a=b.dylib".as_ref()),
+            Some((env[0].0.clone(), env[0].1.clone()))
+        );
+        assert_eq!(split_pair("=x".as_ref()), None);
+    }
 
     #[test]
     fn messages_round_trip() {

@@ -85,6 +85,55 @@ Shortcuts are removed from an application's menu, and all of a bottle's are
 removed when it is deleted. Outside the Flatpak, if the portal is missing,
 Butter writes the desktop entry into `~/.local/share/applications` itself.
 
+## How the Library finds and runs Steam games
+
+The Library tab lists the games the Steam client on this computer has
+installed. Butter only reads Steam's files:
+
+- Steam is looked for in `~/Library/Application Support/Steam` on macOS, and
+  in `~/.steam/steam`, `~/.local/share/Steam` and Steam's Flatpak elsewhere.
+  Its library folders are the ones `steamapps/libraryfolders.vdf` lists.
+- A game is listed if a library folder has an `appmanifest_<id>.acf` for it
+  that says it is fully installed. Steam's own tools, such as the Steamworks
+  redistributables, are left out.
+- The program a game starts is the `.app` bundle in its folder, or else a
+  Mac executable, looked for two folders deep. If there are several, the one
+  named most like the game wins. You can choose another on the game's page.
+- The tags on each cover, such as "Intel, ARM64", are the processors the
+  program has code for, read from its Mach-O header with Rosemary's `machish`.
+  A bundle whose executable is a launcher script counts the Mac executables
+  beside it.
+- Covers are the art Steam shows: what you set with "Set Custom Artwork", or
+  Steam's own cached copy in `appcache/librarycache`. Art Steam hasn't
+  cached is downloaded from Steam's servers once.
+
+Every game runs under Rosemary, under a keeper like any other program. By
+default it runs with **No Prefix**: settings of its own, kept with the game,
+that are a bottle without a prefix. Rosemary runs it with
+`ROSEMARY_PREFIX=off`, so it sees this computer's files as when Steam starts
+it, and **Rosemary Settings** on the game's page has every option a bottle
+has: the runner, backend, Rosemary's emulation tuning, graphics and
+environment variables. A game can run in one of your bottles instead: choose
+one in **Runs In**, or make one with **New Bottle for This Game**, and its
+settings are the bottle's.
+
+Either way the game becomes one of the bottle's programs, tied to its Steam
+app id. A program tied to a Steam app id, which you can also set on any
+program you add to a bottle, is told the id (`SteamAppId`, `SteamGameId` and
+`SteamOverlayGameId`) through `ROSEMARY_ENVIRON`, and Rosemary's Steam bridge
+is told it too.
+
+**Preferred Slice** chooses which part of a universal program Rosemary runs:
+Automatic runs this computer's own if there is one, and the others pass
+Rosemary `--native` or `--emulated`, to run the ARM64 or the Intel code.
+
+If **Steam Overlay** is on, Steam's `gameoverlayrenderer.dylib` is put in
+`DYLD_INSERT_LIBRARIES` for Rosemary itself, not for the game. The overlay
+is a universal library and Rosemary is this computer's own kind of process,
+so on an ARM64 Mac it loads the overlay's ARM64 code, which draws over the
+game whichever slice of it Rosemary runs. The keeper passes `DYLD_` variables
+to Rosemary alone, so they never load into the keeper.
+
 ## How an official build is installed
 
 Each Rosemary release attaches a Steam compatibility tool,

@@ -175,3 +175,34 @@ fn programs_left_behind_survive_the_program_ending() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gives_the_program_the_variables_meant_for_it() {
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let fd = theirs.as_raw_fd();
+    let mut keeper = Command::new(env!("CARGO_BIN_EXE_butter"));
+    keeper
+        .args(["--supervise", "--env", "BUTTER_TEST_VALUE=a=b", "--"])
+        .args(["sh", "-c", "echo \"[$BUTTER_TEST_VALUE]\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    unsafe {
+        keeper.pre_exec(move || {
+            libc::dup2(fd, 3);
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut keeper = keeper.spawn().unwrap();
+    drop(theirs);
+    let mut output = String::new();
+    keeper
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut output)
+        .unwrap();
+    assert_eq!(keeper.wait().unwrap().code(), Some(0));
+    assert!(output.contains("[a=b]"), "{output:?}");
+    drop(ours);
+}

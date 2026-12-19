@@ -47,6 +47,10 @@ pub fn present(window: &Window, existing: Option<Program>, on_save: impl Fn(Prog
         &labels,
         0,
     );
+    let steam_app = adw::EntryRow::builder()
+        .title("Steam App ID")
+        .input_purpose(gtk::InputPurpose::Digits)
+        .build();
 
     if let Some(program) = &existing {
         name.set_text(&program.name);
@@ -55,6 +59,9 @@ pub fn present(window: &Window, existing: Option<Program>, on_save: impl Fn(Prog
         ));
         args.set_text(&join_args(&program.args));
         backend.set_selected(program.backend.index());
+        if let Some(id) = program.steam_app {
+            steam_app.set_text(&id.to_string());
+        }
     }
 
     let group = adw::PreferencesGroup::builder()
@@ -64,8 +71,16 @@ pub fn present(window: &Window, existing: Option<Program>, on_save: impl Fn(Prog
     group.add(&location);
     group.add(&args);
     group.add(&backend);
+    let steam = adw::PreferencesGroup::builder()
+        .title("Steam")
+        .description(
+            "The program is told this app id as Steam would tell it, for games that use Steamworks",
+        )
+        .build();
+    steam.add(&steam_app);
     let page = adw::PreferencesPage::new();
     page.add(&group);
+    page.add(&steam);
 
     let cancel = gtk::Button::with_mnemonic("_Cancel");
     let save = gtk::Button::with_mnemonic(if editing { "_Save" } else { "_Add" });
@@ -86,7 +101,7 @@ pub fn present(window: &Window, existing: Option<Program>, on_save: impl Fn(Prog
             "Add Program"
         })
         .content_width(480)
-        .content_height(420)
+        .content_height(540)
         .child(&toolbar)
         .build();
 
@@ -95,16 +110,19 @@ pub fn present(window: &Window, existing: Option<Program>, on_save: impl Fn(Prog
         let name = name.clone();
         let path = path.clone();
         let args = args.clone();
+        let steam_app = steam_app.clone();
         move || {
-            let args_ok = glib::shell_parse_argv(args.text().as_str()).is_ok()
-                || args.text().trim().is_empty();
-            if args_ok {
-                args.remove_css_class("error");
-            } else {
-                args.add_css_class("error");
+            let args_ok = parse_args(&args.text()).is_some();
+            let app_ok = parse_app_id(&steam_app.text()).is_some();
+            for (row, ok) in [(&args, args_ok), (&steam_app, app_ok)] {
+                if ok {
+                    row.remove_css_class("error");
+                } else {
+                    row.add_css_class("error");
+                }
             }
             save.set_sensitive(
-                path.borrow().is_some() && !name.text().trim().is_empty() && args_ok,
+                path.borrow().is_some() && !name.text().trim().is_empty() && args_ok && app_ok,
             );
         }
     };
@@ -114,6 +132,10 @@ pub fn present(window: &Window, existing: Option<Program>, on_save: impl Fn(Prog
         move |_| validate()
     });
     args.connect_changed({
+        let validate = validate.clone();
+        move |_| validate()
+    });
+    steam_app.connect_changed({
         let validate = validate.clone();
         move |_| validate()
     });
@@ -159,23 +181,12 @@ pub fn present(window: &Window, existing: Option<Program>, on_save: impl Fn(Prog
             let Some(path) = path.borrow().clone() else {
                 return;
             };
-            let text = args.text();
-            let args = if text.trim().is_empty() {
-                Vec::new()
-            } else {
-                glib::shell_parse_argv(text.as_str())
-                    .map(|v| {
-                        v.into_iter()
-                            .map(|a| a.to_string_lossy().into_owned())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
             on_save(Program {
                 name: name.text().trim().to_string(),
                 path,
-                args,
+                args: parse_args(&args.text()).unwrap_or_default(),
                 backend: Backend::from_index(backend.selected()),
+                steam_app: parse_app_id(&steam_app.text()).flatten(),
             });
             dialog.close();
         }
@@ -183,8 +194,30 @@ pub fn present(window: &Window, existing: Option<Program>, on_save: impl Fn(Prog
     dialog.present(Some(&window.widget()));
 }
 
+/// A line of arguments split as a shell would; None if it is not valid.
+pub fn parse_args(text: &str) -> Option<Vec<String>> {
+    if text.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let args = glib::shell_parse_argv(text).ok()?;
+    Some(
+        args.into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
+/// A Steam app id the user typed: Some(None) when left empty.
+fn parse_app_id(text: &str) -> Option<Option<u32>> {
+    let text = text.trim();
+    match text.is_empty() {
+        true => Some(None),
+        false => text.parse().ok().filter(|id| *id > 0).map(Some),
+    }
+}
+
 /// Arguments as one line the user can edit, quoted where needed.
-fn join_args(args: &[String]) -> String {
+pub fn join_args(args: &[String]) -> String {
     let plain = |a: &str| {
         !a.is_empty()
             && a.chars()

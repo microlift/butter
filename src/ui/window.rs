@@ -1,5 +1,5 @@
-//! The main window: a Bottles tab and a Runners tab, with bottle details
-//! pushed on a navigation view.
+//! The main window: Bottles, Library, Runners and Plugins tabs, with bottle
+//! and game details pushed on a navigation view.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -16,6 +16,8 @@ use crate::settings::Settings;
 use crate::shortcuts::Launch;
 use crate::ui::bottle_page::BottlePage;
 use crate::ui::bottles_page::BottlesPage;
+use crate::ui::game_page::GamePage;
+use crate::ui::library_page::LibraryPage;
 use crate::ui::plugins_page::PluginsPage;
 use crate::ui::process_manager::{ProcessManager, WeakProcessManager};
 use crate::ui::runners_page::RunnersPage;
@@ -40,6 +42,7 @@ pub struct Inner {
     /// dialog the user closed can be brought back.
     logs: RefCell<HashMap<String, adw::Dialog>>,
     bottles: OnceCell<BottlesPage>,
+    library: OnceCell<LibraryPage>,
     runners: OnceCell<RunnersPage>,
     plugins: OnceCell<PluginsPage>,
     /// Programs running in bottles.
@@ -136,6 +139,7 @@ impl Window {
             busy: RefCell::default(),
             logs: RefCell::default(),
             bottles: OnceCell::new(),
+            library: OnceCell::new(),
             runners: OnceCell::new(),
             plugins: OnceCell::new(),
             sessions: Sessions::new(),
@@ -156,6 +160,13 @@ impl Window {
             "Bottles",
             "package-x-generic-symbolic",
         );
+        let library = LibraryPage::new(&this);
+        this.0.stack.add_titled_with_icon(
+            library.widget(),
+            Some("library"),
+            "Library",
+            "applications-games-symbolic",
+        );
         let runners = RunnersPage::new(&this);
         this.0.stack.add_titled_with_icon(
             runners.widget(),
@@ -171,6 +182,19 @@ impl Window {
             "application-x-addon-symbolic",
         );
         let _ = this.0.bottles.set(bottles);
+        let _ = this.0.library.set(library);
+        // Steam may have installed or removed games since it was last shown.
+        let weak = Rc::downgrade(&this.0);
+        this.0
+            .stack
+            .connect_visible_child_name_notify(move |stack| {
+                if let Some(inner) = weak.upgrade()
+                    && stack.visible_child_name().as_deref() == Some("library")
+                    && let Some(page) = inner.library.get()
+                {
+                    page.refresh();
+                }
+            });
         let _ = this.0.runners.set(runners);
         let _ = this.0.plugins.set(plugins);
         this.refresh_plugins();
@@ -263,35 +287,44 @@ impl Window {
         backend: Backend,
         name: &str,
     ) {
-        if let Some(session) = self.start(bottle, target, args, backend, name) {
-            let toast = adw::Toast::builder()
-                .title(glib::markup_escape_text(&format!("Starting {name}…")))
-                .button_label("Show")
-                .build();
-            let (window, bottle, id) = (self.clone(), bottle.clone(), session.id);
-            toast.connect_button_clicked(move |_| {
-                window.show_processes(&bottle, Some(id));
-            });
-            self.toast(toast);
-        }
+        let command = bottle.run_command(target, args, backend);
+        self.run(bottle, command, name);
+    }
+
+    /// Start `command` in `bottle` and report how it ends.
+    pub fn run(
+        &self,
+        bottle: &Bottle,
+        command: anyhow::Result<std::process::Command>,
+        name: &str,
+    ) -> Option<Rc<Session>> {
+        let session = self.start(bottle, command, name)?;
+        let toast = adw::Toast::builder()
+            .title(glib::markup_escape_text(&format!("Starting {name}…")))
+            .button_label("Show")
+            .build();
+        let (window, bottle, id) = (self.clone(), bottle.clone(), session.id);
+        toast.connect_button_clicked(move |_| {
+            window.show_processes(&bottle, Some(id));
+        });
+        self.toast(toast);
+        Some(session)
     }
 
     /// Start a shell in `bottle`, `rosemary run /bin/bash`, and show its
     /// terminal in the process manager.
     pub fn open_shell(&self, bottle: &Bottle) {
-        let shell = std::path::Path::new(SHELL);
-        if let Some(session) = self.start(bottle, shell, &[], Backend::Auto, "Shell") {
+        let command = bottle.run_command(std::path::Path::new(SHELL), &[], Backend::Auto);
+        if let Some(session) = self.start(bottle, command, "Shell") {
             self.show_processes(bottle, Some(session.id));
         }
     }
 
-    /// Start `target` in `bottle`, reporting failure and how it ends.
+    /// Start `command` in `bottle`, reporting failure and how it ends.
     fn start(
         &self,
         bottle: &Bottle,
-        target: &std::path::Path,
-        args: &[String],
-        backend: Backend,
+        command: anyhow::Result<std::process::Command>,
         name: &str,
     ) -> Option<Rc<Session>> {
         let on_end = {
@@ -320,10 +353,9 @@ impl Window {
                 window.toast(toast);
             }
         };
-        match self
-            .sessions()
-            .launch(bottle, target, args, backend, name, on_end)
-        {
+        let session =
+            command.and_then(|command| self.sessions().launch(bottle, command, name, on_end));
+        match session {
             Ok(session) => Some(session),
             Err(e) => {
                 self.present();
@@ -507,6 +539,11 @@ impl Window {
 
     pub fn sessions(&self) -> &Sessions {
         &self.0.sessions
+    }
+
+    pub fn show_game(&self, entry: crate::library::Entry) {
+        let page = GamePage::new(self, entry);
+        self.push(page.widget().clone(), page);
     }
 
     pub fn show_bottle(&self, bottle: Bottle) {

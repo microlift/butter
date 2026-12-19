@@ -4,6 +4,8 @@
 pub mod bottle_page;
 pub mod bottles_page;
 pub mod env_dialog;
+pub mod game_page;
+pub mod library_page;
 pub mod new_bottle;
 pub mod permissions;
 pub mod plugins;

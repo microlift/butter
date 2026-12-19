@@ -63,6 +63,7 @@ dependencies = [
  "gtk4",
  "libadwaita",
  "libc",
+ "machish",
  "plist",
  "pulldown-cmark",
  "semver",
@@ -787,6 +788,11 @@ name = "log"
 version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
+
+[[package]]
+name = "machish"
+version = "0.6.1"
+source = "git+https://github.com/microlift/rosemary#cb9660b397fa802027e64b483ac4a69ffc5db1fc"
 
 [[package]]
 name = "memchr"

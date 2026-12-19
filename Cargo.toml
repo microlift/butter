@@ -26,6 +26,8 @@ sha2 = "0.10"
 pulldown-cmark = { version = "0.13", default-features = false }
 plist = { version = "1", default-features = false }
 which = "8.0.6"
+# Only the no_std core, to read Mach-O headers.
+machish = { git = "https://github.com/microlift/rosemary", default-features = false }
 
 [profile.release]
 lto = "thin"

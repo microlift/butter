@@ -15,6 +15,10 @@ use crate::util;
 
 const MANIFEST: &str = "bottle.toml";
 
+/// How the id of a Library game's own settings begins, followed by its
+/// Steam app id. Bottle ids are slugs, which never hold `@`.
+pub const GAME_ID_PREFIX: &str = "@game-";
+
 /// Generates the small enums the settings pages pick from: each has its
 /// variants in order, a label, and the value Rosemary is given.
 macro_rules! choice {
@@ -208,6 +212,9 @@ pub struct Program {
     pub args: Vec<String>,
     #[serde(default)]
     pub backend: Backend,
+    /// The Steam app it is, so it is told its app id as Steam would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam_app: Option<u32>,
 }
 
 /// A variable the user set for a bottle.
@@ -249,6 +256,10 @@ pub fn valid_forward_name(name: &str) -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     pub name: String,
+    /// Run programs with no prefix (`ROSEMARY_PREFIX=off`), seeing this
+    /// computer's files, as a Library game does on this Mac.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unprefixed: bool,
     #[serde(default)]
     pub runner: Option<String>,
     #[serde(default)]
@@ -414,6 +425,9 @@ impl Bottle {
     /// Where applications are installed in the guest: `/Applications`, and
     /// each user's `~/Applications`.
     pub fn application_dirs(&self) -> Vec<PathBuf> {
+        if self.config.unprefixed {
+            return Vec::new();
+        }
         let drive = self.drive();
         let mut dirs = vec![drive.join("Applications")];
         if let Ok(users) = std::fs::read_dir(drive.join("Users")) {
@@ -443,7 +457,7 @@ impl Bottle {
 
     /// Whether Rosemary has made the prefix.
     pub fn is_ready(&self) -> bool {
-        self.prefix().join(".rosemary").is_dir()
+        self.config.unprefixed || self.prefix().join(".rosemary").is_dir()
     }
 
     pub fn runner(&self) -> Option<Runner> {
@@ -479,11 +493,18 @@ impl Bottle {
     /// The environment Rosemary is run with for this bottle. The programs
     /// it runs get only what `ROSEMARY_ENVIRON` gives them.
     pub fn environment(&self) -> Vec<(String, String)> {
+        self.environment_for(None)
+    }
+
+    /// [`Bottle::environment`] for a program that is the Steam app
+    /// `steam_app`: it and Rosemary's Steam bridge are told the app id.
+    fn environment_for(&self, steam_app: Option<u32>) -> Vec<(String, String)> {
         let c = &self.config;
-        let mut env = vec![(
-            "ROSEMARY_PREFIX".to_string(),
-            self.prefix().display().to_string(),
-        )];
+        let prefix = match c.unprefixed {
+            true => "off".to_string(),
+            false => self.prefix().display().to_string(),
+        };
+        let mut env = vec![("ROSEMARY_PREFIX".to_string(), prefix)];
         let mut set = |key: &str, value: Option<&str>| {
             if let Some(value) = value {
                 env.push((key.to_string(), value.to_string()));
@@ -561,6 +582,13 @@ impl Bottle {
 
         let mut guest = Vec::new();
         let mut own = Vec::new();
+        for (name, value) in steam_app.map(steam_variables).into_iter().flatten() {
+            // The user's own variables of the same names win.
+            if !c.variables.iter().any(|v| v.enabled && v.name == name) {
+                guest.push(format!("{name}={value}"));
+                own.push((name.to_string(), value));
+            }
+        }
         for var in c.variables.iter().filter(|v| v.enabled) {
             if var.problem().is_some() {
                 continue;
@@ -634,6 +662,12 @@ impl Bottle {
         } else {
             backend
         };
+        let steam_app = self
+            .config
+            .programs
+            .iter()
+            .find(|p| p.path == target)
+            .and_then(|p| p.steam_app);
         let mut command = runner.command();
         command.arg("run");
         if let Some(flag) = backend.value() {
@@ -642,7 +676,7 @@ impl Bottle {
         command
             .arg(target)
             .args(args)
-            .envs(self.environment())
+            .envs(self.environment_for(steam_app))
             .current_dir(target.parent().unwrap_or(Path::new("/")));
         Ok(command)
     }
@@ -672,36 +706,79 @@ impl Bottle {
     }
 }
 
+/// The variables Steam starts a game with that tell it its app id.
+pub fn steam_variables(app: u32) -> [(&'static str, String); 3] {
+    let id = app.to_string();
+    [
+        ("SteamAppId", id.clone()),
+        ("SteamGameId", id.clone()),
+        ("SteamOverlayGameId", id),
+    ]
+}
+
 pub fn list() -> Vec<Bottle> {
     let Ok(entries) = std::fs::read_dir(Paths::get().bottles()) else {
         return Vec::new();
     };
     let mut list: Vec<Bottle> = entries
         .flatten()
-        .filter_map(|e| load_dir(&e.path()))
+        .filter_map(|e| load_dir(&e.file_name().to_string_lossy(), &e.path()))
         .collect();
     list.sort_by_key(|b| b.config.name.to_lowercase());
     list
 }
 
-fn load_dir(dir: &Path) -> Option<Bottle> {
+/// The settings of every Library game that has its own.
+pub fn game_bottles() -> Vec<Bottle> {
+    let Ok(entries) = std::fs::read_dir(game_bottles_dir()) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| load(&game_id(e.file_name().to_str()?.parse().ok()?)))
+        .collect()
+}
+
+fn game_bottles_dir() -> PathBuf {
+    Paths::get().library().join("games")
+}
+
+/// Where the Steam app `app`'s own settings live.
+pub fn game_dir(app: u32) -> PathBuf {
+    game_bottles_dir().join(app.to_string())
+}
+
+/// The id of the Steam app `app`'s own settings.
+pub fn game_id(app: u32) -> String {
+    format!("{GAME_ID_PREFIX}{app}")
+}
+
+/// Where the bottle `id` lives.
+pub fn dir_of(id: &str) -> Option<PathBuf> {
+    if let Some(app) = id.strip_prefix(GAME_ID_PREFIX) {
+        return Some(game_dir(app.parse().ok()?));
+    }
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    Some(Paths::get().bottles().join(id))
+}
+
+fn load_dir(id: &str, dir: &Path) -> Option<Bottle> {
     let text = std::fs::read_to_string(dir.join(MANIFEST)).ok()?;
     let mut config: Config = toml::from_str(&text)
         .map_err(|e| eprintln!("butter: skipping {}: {e}", dir.join(MANIFEST).display()))
         .ok()?;
     config.upgrade();
     Some(Bottle {
-        id: dir.file_name()?.to_string_lossy().into_owned(),
+        id: id.to_string(),
         dir: dir.to_path_buf(),
         config,
     })
 }
 
 pub fn load(id: &str) -> Option<Bottle> {
-    if id.is_empty() || id.contains('/') {
-        return None;
-    }
-    load_dir(&Paths::get().bottles().join(id))
+    load_dir(id, &dir_of(id)?)
 }
 
 /// Make a bottle's directory and manifest. Its prefix is created separately,
@@ -796,6 +873,46 @@ mod tests {
         let text = toml::to_string_pretty(&config).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
         assert_eq!(back.runner.as_deref(), Some("rosemary-v0.2.0"));
+    }
+
+    #[test]
+    fn runs_without_a_prefix_when_unprefixed() {
+        let mut config = Config::new("x", None);
+        config.unprefixed = true;
+        let bottle = bottle(config);
+        assert_eq!(
+            bottle.environment()[0],
+            ("ROSEMARY_PREFIX".into(), "off".into())
+        );
+        assert!(bottle.is_ready() && bottle.application_dirs().is_empty());
+    }
+
+    #[test]
+    fn keeps_game_settings_apart_from_bottles() {
+        let game = dir_of(&game_id(105600)).unwrap();
+        assert!(game.ends_with("library/games/105600"));
+        assert!(dir_of("@game-../x").is_none());
+        assert!(dir_of("games").unwrap().ends_with("bottles/games"));
+    }
+
+    #[test]
+    fn tells_steam_games_their_app_id() {
+        let mut config = Config::new("x", None);
+        config.set_variable(EnvVar {
+            name: "SteamGameId".into(),
+            value: Some("7".into()),
+            target: EnvTarget::Guest,
+            enabled: true,
+        });
+        let env: BTreeMap<_, _> = bottle(config)
+            .environment_for(Some(105600))
+            .into_iter()
+            .collect();
+        assert_eq!(
+            env["ROSEMARY_ENVIRON"], "SteamAppId=105600\nSteamOverlayGameId=105600\nSteamGameId=7",
+            "the user's own value wins"
+        );
+        assert_eq!(env["SteamAppId"], "105600", "the Steam bridge sees it too");
     }
 
     #[test]

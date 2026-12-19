@@ -148,7 +148,10 @@ impl BottlePage {
         content.add(&this.advanced_group());
         content.add(&this.environment_group());
         content.add(&this.prefix_group());
-        content.add(&this.danger_group());
+        // A Library game's own settings go with the game.
+        if !this.bottle().config.unprefixed {
+            content.add(&this.danger_group());
+        }
         this.refresh_programs();
         this.watch_applications();
         this.rescan();
@@ -233,11 +236,13 @@ impl BottlePage {
     }
 
     fn programs_group(&self) -> adw::PreferencesGroup {
+        let description = match self.bottle().config.unprefixed {
+            true => "Programs this game's settings run",
+            false => "Apps installed in the bottle's Applications folder appear here by themselves",
+        };
         let group = adw::PreferencesGroup::builder()
             .title("Applications")
-            .description(
-                "Apps installed in the bottle's Applications folder appear here by themselves",
-            )
+            .description(description)
             .build();
         let rescan = ui::icon_button("view-refresh-symbolic", "Look for Applications Again");
         let weak = self.weak();
@@ -403,6 +408,7 @@ impl BottlePage {
                         path: app.path.clone(),
                         args: Vec::new(),
                         backend: Backend::Auto,
+                        steam_app: None,
                     },
                     added: None,
                     app: Some(app.clone()),
@@ -774,14 +780,16 @@ impl BottlePage {
             |c| c.backend,
             |c, v| c.backend = v,
         ));
-        group.add(&self.choice(
-            "Home Folder",
-            Some("Where programs keep documents and settings"),
-            PrefixHome::ALL,
-            PrefixHome::label,
-            |c| c.prefix_home,
-            |c, v| c.prefix_home = v,
-        ));
+        if !self.bottle().config.unprefixed {
+            group.add(&self.choice(
+                "Home Folder",
+                Some("Where programs keep documents and settings"),
+                PrefixHome::ALL,
+                PrefixHome::label,
+                |c| c.prefix_home,
+                |c, v| c.prefix_home = v,
+            ));
+        }
         group.add(&self.switch(
             "Disable Metal Support",
             "Hides the Vulkan driver from Rosemary. This may help with older hardware and applications where Metal translation doesn't work properly yet",
@@ -1428,11 +1436,16 @@ impl BottlePage {
     }
 
     fn prefix_group(&self) -> adw::PreferencesGroup {
+        // Without a prefix only the log is left to show.
+        let prefixed = !self.bottle().config.unprefixed;
         let bottle = self.bottle();
-        let group = adw::PreferencesGroup::builder()
-            .title("Prefix")
-            .description("The Darwin filesystem programs in this bottle see as /")
-            .build();
+        let group = match prefixed {
+            true => adw::PreferencesGroup::builder()
+                .title("Prefix")
+                .description("The Darwin filesystem programs in this bottle see as /")
+                .build(),
+            false => adw::PreferencesGroup::builder().title("Logs").build(),
+        };
 
         let location = adw::ActionRow::builder()
             .title("Location")
@@ -1456,6 +1469,7 @@ impl BottlePage {
             }
         });
         location.add_suffix(&open);
+        location.set_visible(prefixed);
         group.add(&location);
 
         let size = adw::ActionRow::builder()
@@ -1468,6 +1482,7 @@ impl BottlePage {
             let bytes = crate::process::background(move || crate::util::dir_size(&dir)).await;
             size_row.set_subtitle(&crate::util::format_size(bytes));
         });
+        size.set_visible(prefixed);
         group.add(&size);
 
         let policy = self.choice(
@@ -1489,6 +1504,7 @@ impl BottlePage {
                 }
             }
         });
+        policy.set_visible(prefixed);
         group.add(&policy);
 
         let maintenance = adw::ExpanderRow::builder()
@@ -1541,6 +1557,7 @@ impl BottlePage {
             });
             maintenance.add_row(&row);
         }
+        maintenance.set_visible(prefixed);
         group.add(&maintenance);
 
         let log = adw::ActionRow::builder()

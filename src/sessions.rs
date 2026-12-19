@@ -17,7 +17,7 @@ use std::time::Duration;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
-use crate::bottle::{self, Backend, Bottle};
+use crate::bottle::{self, Bottle};
 use crate::procs::{self, Id};
 use crate::supervisor::{self, Report};
 use crate::util;
@@ -279,7 +279,7 @@ impl Sessions {
     /// The registry, with the programs earlier Butters left running.
     pub fn new() -> Sessions {
         let this = Sessions::default();
-        for bottle in bottle::list() {
+        for bottle in bottle::list().into_iter().chain(bottle::game_bottles()) {
             this.adopt(&bottle);
         }
         this
@@ -324,18 +324,15 @@ impl Sessions {
             .collect()
     }
 
-    /// Start `target` in `bottle` under a keeper. `on_end` is called once,
-    /// when the program exits or fails to start.
+    /// Start `command`, made by one of `bottle`'s methods, under a keeper.
+    /// `on_end` is called once, when the program exits or fails to start.
     pub fn launch(
         &self,
         bottle: &Bottle,
-        target: &Path,
-        args: &[String],
-        backend: Backend,
+        command: Command,
         name: &str,
         on_end: impl FnOnce(&Session) + 'static,
     ) -> anyhow::Result<Rc<Session>> {
-        let command = bottle.run_command(target, args, backend)?;
         let (log_path, mut log) = new_log(&bottle.logs())?;
         // A terminal wants carriage returns too.
         write!(log, "$ {}\r\n", crate::process::describe(&command))?;
@@ -348,15 +345,27 @@ impl Sessions {
         }
 
         let (ours, theirs) = UnixStream::pair()?;
+        // dyld reads these as the keeper starts, so only the program gets them.
+        let (for_program, for_both): (Vec<_>, Vec<_>) = command
+            .get_envs()
+            .partition(|(key, value)| value.is_some() && is_dyld_variable(key));
+        let for_program: Vec<_> = for_program
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.to_owned(), value?.to_owned())))
+            .collect();
         let mut keeper = Command::new(std::env::current_exe()?);
         keeper
             .arg0("butter")
-            .args(supervisor::arguments(&log_path, command.get_program()))
+            .args(supervisor::arguments(
+                &log_path,
+                &for_program,
+                command.get_program(),
+            ))
             .args(command.get_args())
             // VTE emulates xterm; the bottle's own variables may still override it.
             .env("TERM", "xterm-256color")
             .env("COLORTERM", "truecolor");
-        for (key, value) in command.get_envs() {
+        for (key, value) in for_both {
             match value {
                 Some(value) => keeper.env(key, value),
                 None => keeper.env_remove(key),
@@ -707,6 +716,11 @@ impl Sessions {
 fn last_log_target(bottle: &Bottle) -> Option<PathBuf> {
     let target = std::fs::read_link(bottle.last_log()).ok()?;
     Some(bottle.logs().join(target.file_name()?))
+}
+
+/// Whether dyld reads `key` as a process starts.
+fn is_dyld_variable(key: &std::ffi::OsStr) -> bool {
+    key.as_encoded_bytes().starts_with(b"DYLD_")
 }
 
 /// A new log file in `dir`, named for now.

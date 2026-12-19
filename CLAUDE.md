@@ -62,6 +62,8 @@ Everything is one crate in `src/`.
   releases.
 * **`bottle.rs`, `apps.rs`, `shortcuts.rs`, `icons.rs`** — bottles, application discovery from `Info.plist`, desktop
   shortcuts and `.icns` conversion.
+* **`steam/`, `library.rs`, `macho.rs`** — the Library: Steam's installed games read from its manifests, their art,
+  Mach-O architectures (through Rosemary's `machish`), and running them under Rosemary with their own prefix-less settings or in a bottle.
 * **`plugins.rs`** — the plugin host. A plugin is a folder with a `plugin.toml` manifest and a Python entry point
   using the `butter` module in `sdk/python/`; each action runs in its own `python3` process talking JSON lines over
   stdio. `plugins/` holds the built-in plugins (currently Roblox). Changes to the protocol must keep `plugins.rs`,
