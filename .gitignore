@@ -6,3 +6,4 @@
 /result
 __pycache__/
 .DS_STORE
+.direnv
