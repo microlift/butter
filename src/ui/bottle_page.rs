@@ -149,7 +149,7 @@ impl BottlePage {
         content.add(&this.environment_group());
         content.add(&this.prefix_group());
         // A Library game's own settings go with the game.
-        if !this.bottle().config.unprefixed {
+        if !this.bottle().is_game() {
             content.add(&this.danger_group());
         }
         this.refresh_programs();
@@ -236,7 +236,7 @@ impl BottlePage {
     }
 
     fn programs_group(&self) -> adw::PreferencesGroup {
-        let description = match self.bottle().config.unprefixed {
+        let description = match self.bottle().is_game() {
             true => "Programs this game's settings run",
             false => "Apps installed in the bottle's Applications folder appear here by themselves",
         };
@@ -1476,7 +1476,11 @@ impl BottlePage {
             .title("Disk Usage")
             .subtitle("Calculating…")
             .build();
-        let dir = bottle.dir.clone();
+        let dir = bottle
+            .config
+            .prefix
+            .clone()
+            .unwrap_or_else(|| bottle.dir.clone());
         let size_row = size.clone();
         glib::spawn_future_local(async move {
             let bytes = crate::process::background(move || crate::util::dir_size(&dir)).await;

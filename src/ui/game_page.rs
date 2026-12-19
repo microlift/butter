@@ -25,6 +25,17 @@ const ART_SCALE: i32 = 2;
 const CONTENT_WIDTH: i32 = 720;
 const SPACING: i32 = 24;
 
+/// Where the Runs In row runs the game.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Choice {
+    /// Its own settings, with no prefix.
+    NoPrefix,
+    /// Its own settings, in the prefix Rosemary's Steam tool made.
+    SteamPrefix,
+    /// One of the user's bottles, by id.
+    Bottle(String),
+}
+
 #[derive(Clone)]
 pub struct GamePage(Rc<Inner>);
 
@@ -32,9 +43,8 @@ struct Inner {
     page: adw::NavigationPage,
     window: Window,
     entry: RefCell<Entry>,
-    /// What each choice of the Runs In row stands for: a bottle's id, or
-    /// None for the game's own settings.
-    choices: RefCell<Vec<Option<String>>>,
+    /// What each choice of the Runs In row stands for.
+    choices: RefCell<Vec<Choice>>,
     /// Set while Butter changes the rows, so they are not saved back.
     syncing: Cell<bool>,
     subtitle: gtk::Label,
@@ -97,7 +107,7 @@ impl GamePage {
 
         let runs_in = adw::ComboRow::builder()
             .title("Runs In")
-            .subtitle("With settings of its own and no prefix, or in one of your bottles")
+            .subtitle("With settings of its own, or in one of your bottles")
             .build();
         let rosemary = adw::ActionRow::builder()
             .title("Rosemary Settings")
@@ -274,11 +284,8 @@ impl GamePage {
             .settings()
             .default_runner
             .or_else(|| runner::installed().first().map(|r| r.id.clone()));
-        let mut bottle = library::bottle_for(&self.entry().game, &settings, runner)?;
-        let unsaved = !bottle.dir.join("bottle.toml").is_file();
-        if (library::link(&mut bottle, &self.entry(), &settings) || unsaved)
-            && let Err(e) = bottle.save()
-        {
+        let (bottle, changed) = library::bottle_for(&self.entry(), &settings, runner)?;
+        if changed && let Err(e) = bottle.save() {
             self.window().error(format!(
                 "Could not save the settings of {}: {e}",
                 bottle.config.name
@@ -339,8 +346,8 @@ impl GamePage {
             }
             let chosen = inner.choices.borrow().get(row.selected() as usize).cloned();
             let this = GamePage(inner);
-            if let Some(bottle) = chosen
-                && this.edit(|s| s.bottle = bottle).is_some()
+            if let Some(choice) = chosen
+                && this.edit(|s| choose(s, choice)).is_some()
             {
                 this.refresh();
             }
@@ -440,18 +447,22 @@ impl GamePage {
 
     /// List the bottles in the Runs In row again.
     fn refresh_choices(&self) {
-        let mut choices: Vec<Option<String>> = vec![None];
+        let has_steam_prefix = self.entry().steam_prefix.is_some();
+        let mut choices = vec![Choice::NoPrefix];
         let mut labels: Vec<String> = vec!["No Prefix".into()];
+        if has_steam_prefix {
+            choices.push(Choice::SteamPrefix);
+            labels.push("Rosemary's Steam Prefix".into());
+        }
         for bottle in bottle::list() {
-            choices.push(Some(bottle.id));
+            choices.push(Choice::Bottle(bottle.id));
             labels.push(bottle.config.name);
         }
+        let current = chosen(&self.settings(), has_steam_prefix);
         // A bottle deleted since it was chosen stays listed, so it is clear
         // why the game cannot start.
-        let current = self.settings().bottle;
-        if let Some(id) = current
-            .as_ref()
-            .filter(|id| !choices.contains(&Some((*id).clone())))
+        if let Choice::Bottle(id) = &current
+            && !choices.contains(&current)
         {
             labels.push(format!("{id} (Missing)"));
             choices.push(current.clone());
@@ -537,6 +548,26 @@ impl GamePage {
         let entry = self.entry();
         let command = library::command(&bottle, &entry, &self.settings());
         self.window().run(&bottle, command, &entry.game.name);
+    }
+}
+
+/// What the Runs In row shows for `settings`.
+fn chosen(settings: &GameSettings, has_steam_prefix: bool) -> Choice {
+    match &settings.bottle {
+        Some(id) => Choice::Bottle(id.clone()),
+        None if settings.steam_prefix && has_steam_prefix => Choice::SteamPrefix,
+        None => Choice::NoPrefix,
+    }
+}
+
+/// Make `settings` run the game where `choice` says.
+fn choose(settings: &mut GameSettings, choice: Choice) {
+    match choice {
+        Choice::NoPrefix | Choice::SteamPrefix => {
+            settings.bottle = None;
+            settings.steam_prefix = choice == Choice::SteamPrefix;
+        }
+        Choice::Bottle(id) => settings.bottle = Some(id),
     }
 }
 

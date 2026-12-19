@@ -10,6 +10,18 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Whether this process may write in `path`. Unlike its permission bits,
+/// this also sees a read-only mount, such as a Flatpak's read-only access
+/// to a folder.
+pub fn is_writable(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+}
+
 /// A directory-safe identifier derived from `name`.
 pub fn slugify(name: &str) -> String {
     let mut slug = String::new();

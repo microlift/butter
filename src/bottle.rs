@@ -19,6 +19,15 @@ const MANIFEST: &str = "bottle.toml";
 /// Steam app id. Bottle ids are slugs, which never hold `@`.
 pub const GAME_ID_PREFIX: &str = "@game-";
 
+/// The file Rosemary writes last when it makes a prefix, so a folder holding
+/// it is a finished Rosemary prefix.
+const PREFIX_STATE: &str = ".rosemary/state.yaml";
+
+/// Whether Rosemary has made a prefix at `dir`.
+pub fn is_rosemary_prefix(dir: &Path) -> bool {
+    dir.join(PREFIX_STATE).is_file()
+}
+
 /// Generates the small enums the settings pages pick from: each has its
 /// variants in order, a label, and the value Rosemary is given.
 macro_rules! choice {
@@ -260,6 +269,10 @@ pub struct Config {
     /// computer's files, as a Library game does on this Mac.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unprefixed: bool,
+    /// A prefix outside the bottle's folder, such as the one Rosemary's
+    /// Steam tool made for a Library game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<PathBuf>,
     #[serde(default)]
     pub runner: Option<String>,
     #[serde(default)]
@@ -414,7 +427,15 @@ pub struct Bottle {
 impl Bottle {
     /// The Rosemary prefix: the directory whose `root/` is the guest's `/`.
     pub fn prefix(&self) -> PathBuf {
-        self.dir.join("prefix")
+        self.config
+            .prefix
+            .clone()
+            .unwrap_or_else(|| self.dir.join("prefix"))
+    }
+
+    /// Whether these are a Library game's own settings.
+    pub fn is_game(&self) -> bool {
+        self.id.starts_with(GAME_ID_PREFIX)
     }
 
     /// The guest's `/`.
@@ -885,6 +906,19 @@ mod tests {
             ("ROSEMARY_PREFIX".into(), "off".into())
         );
         assert!(bottle.is_ready() && bottle.application_dirs().is_empty());
+    }
+
+    #[test]
+    fn runs_in_a_prefix_outside_its_folder() {
+        let mut config = Config::new("x", None);
+        config.prefix = Some("/steam/steamapps/compatdata/7/pfx".into());
+        assert_eq!(
+            bottle(config).environment()[0],
+            (
+                "ROSEMARY_PREFIX".into(),
+                "/steam/steamapps/compatdata/7/pfx".into()
+            )
+        );
     }
 
     #[test]

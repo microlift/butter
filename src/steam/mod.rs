@@ -14,8 +14,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::apps;
+use crate::bottle;
 use crate::config::Paths;
 use crate::macho::{self, Arch};
+use crate::util;
 
 /// `StateFlags` bit Steam sets once an app is fully installed.
 const FULLY_INSTALLED: u64 = 4;
@@ -32,6 +34,14 @@ const SEARCH_DEPTH: u32 = 2;
 /// Where Steam serves the art of every app, by app id and file name.
 const ART_CDN: &str = "https://cdn.cloudflare.steamstatic.com/steam/apps";
 
+/// Where Steam keeps a compatibility tool's files for each game, in a
+/// library folder.
+const COMPAT_DATA: &str = "steamapps/compatdata";
+
+/// The folder in a game's compatibility data that Rosemary's Steam tool uses
+/// as its prefix. Proton keeps its Wine prefix in the same folder.
+const TOOL_PREFIX: &str = "pfx";
+
 /// Folders a Mac game's archive may leave beside the game.
 const IGNORED_FOLDERS: &[&str] = &["__MACOSX"];
 
@@ -43,6 +53,8 @@ pub struct Game {
     pub name: String,
     /// The folder it is installed in.
     pub dir: PathBuf,
+    /// The library folder that holds it.
+    pub library: PathBuf,
     /// The Steam installation that owns it.
     pub root: PathBuf,
 }
@@ -81,6 +93,27 @@ pub fn roots() -> Vec<PathBuf> {
             .into_iter()
             .filter(|root| root.join("steamapps").is_dir()),
     )
+}
+
+/// The prefix Rosemary's Steam compatibility tool made for `game`, if it made
+/// one and Butter can write to it. A game once run with Proton has a Wine
+/// prefix in the same folder, so only a folder Rosemary has made a prefix of
+/// counts. None on macOS, where Steam runs Mac games itself.
+pub fn tool_prefix(game: &Game) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return None;
+    }
+    // Steam keeps the data with the game, but older releases kept all of it
+    // in the main library folder.
+    [&game.library, &game.root]
+        .into_iter()
+        .map(|folder| {
+            folder
+                .join(COMPAT_DATA)
+                .join(game.id.to_string())
+                .join(TOOL_PREFIX)
+        })
+        .find(|prefix| bottle::is_rosemary_prefix(prefix) && util::is_writable(prefix))
 }
 
 /// Every game the Steam installations have fully installed, by name.
@@ -155,6 +188,7 @@ fn parse_manifest(text: &str, library: &Path, root: &Path) -> Option<Game> {
             .unwrap_or(install_dir)
             .to_string(),
         dir: library.join("steamapps/common").join(install_dir),
+        library: library.to_path_buf(),
         root: root.to_path_buf(),
     })
 }
@@ -399,6 +433,7 @@ mod tests {
                 id: 105600,
                 name: "Terraria".into(),
                 dir: "/lib/steamapps/common/Terraria".into(),
+                library: library.into(),
                 root: root.into(),
             })
         );
@@ -464,6 +499,49 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn finds_the_steam_tools_prefix_but_not_protons() {
+        let root = scratch("compat");
+        let library = root.join("games");
+        let game = Game {
+            id: 7,
+            name: "Seven".into(),
+            dir: library.join("steamapps/common/Seven"),
+            library: library.clone(),
+            root: root.clone(),
+        };
+        // Proton's Wine prefix alone is not a Rosemary prefix.
+        let pfx = library.join("steamapps/compatdata/7/pfx");
+        std::fs::create_dir_all(pfx.join("drive_c")).unwrap();
+        std::fs::write(pfx.join("system.reg"), b"WINE REGISTRY").unwrap();
+        assert_eq!(tool_prefix(&game), None);
+        // Rosemary makes its prefix beside Proton's once the game switches.
+        std::fs::create_dir_all(pfx.join(".rosemary")).unwrap();
+        assert_eq!(tool_prefix(&game), None, "not finished yet");
+        std::fs::write(pfx.join(".rosemary/state.yaml"), b"version: 1\n").unwrap();
+        assert_eq!(tool_prefix(&game), Some(pfx));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn finds_the_steam_tools_prefix_in_the_main_library() {
+        let root = scratch("compat-main");
+        let game = Game {
+            id: 7,
+            name: "Seven".into(),
+            dir: root.join("other/steamapps/common/Seven"),
+            library: root.join("other"),
+            root: root.clone(),
+        };
+        let pfx = root.join("steamapps/compatdata/7/pfx");
+        std::fs::create_dir_all(pfx.join(".rosemary")).unwrap();
+        std::fs::write(pfx.join(".rosemary/state.yaml"), b"version: 1\n").unwrap();
+        assert_eq!(tool_prefix(&game), Some(pfx));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn finds_art_in_either_cache_layout() {
         let root = scratch("art");
@@ -471,6 +549,7 @@ mod tests {
             id: 7,
             name: "Seven".into(),
             dir: root.join("steamapps/common/Seven"),
+            library: root.clone(),
             root: root.clone(),
         };
         assert_eq!(local_art(&game, Art::Capsule), None);

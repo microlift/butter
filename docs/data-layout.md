@@ -7,7 +7,7 @@
 | Butter's Rust toolchain | `$XDG_DATA_HOME/butter/toolchain/` |
 | Runner builds in progress, resumed on the next launch if Butter quits first | `$XDG_DATA_HOME/butter/builds.toml` |
 | How each Library game runs | `$XDG_DATA_HOME/butter/library/games.toml` |
-| A Library game's own Rosemary settings, a bottle without a prefix | `$XDG_DATA_HOME/butter/library/games/<app id>/` (`bottle.toml`, `logs/`, and `run/` while it runs) |
+| A Library game's own Rosemary settings, a bottle whose prefix is Rosemary's Steam prefix or none | `$XDG_DATA_HOME/butter/library/games/<app id>/` (`bottle.toml`, `logs/`, and `run/` while it runs) |
 | Build cache and release list | `$XDG_CACHE_HOME/butter/` |
 | Steam art Steam had not cached | `$XDG_CACHE_HOME/butter/steam-art/` |
 | Application icons, converted to PNG | `$XDG_CACHE_HOME/butter/icons/` |

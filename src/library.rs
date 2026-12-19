@@ -1,11 +1,12 @@
 //! The Library: the games Steam has installed, and how Butter runs each one.
 //!
 //! Every game runs under Rosemary. By default it runs with settings of its
-//! own and no prefix (`ROSEMARY_PREFIX=off`), seeing this computer's files as
-//! when Steam starts it; those settings are a bottle without a prefix, kept
-//! in the Library's folder, so a game has every option a bottle has. A game
-//! can instead run in one of the user's bottles. Either way it is one of the
-//! bottle's programs, told its Steam app id.
+//! own, kept in the Library's folder as a bottle, so a game has every option a
+//! bottle has. Those settings use the prefix Rosemary's Steam tool made for
+//! the game if there is one, so the game keeps the files it has when Steam
+//! starts it; otherwise no prefix (`ROSEMARY_PREFIX=off`). A game can instead
+//! run in one of the user's bottles. Either way it is one of the bottle's
+//! programs, told its Steam app id.
 //!
 //! Steam's overlay is inserted with `DYLD_INSERT_LIBRARIES` into Rosemary,
 //! a host process, never into the guest: the overlay is a universal library,
@@ -39,9 +40,13 @@ fn yes() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameSettings {
     /// One of the user's bottles to run it in; none runs it with its own
-    /// settings and no prefix.
+    /// settings.
     #[serde(default)]
     pub bottle: Option<String>,
+    /// Run with its own settings in the prefix Rosemary's Steam tool made,
+    /// if there is one, rather than with no prefix.
+    #[serde(default = "yes")]
+    pub steam_prefix: bool,
     /// The program to start, in place of the one Butter found.
     #[serde(default)]
     pub program: Option<PathBuf>,
@@ -59,6 +64,7 @@ impl Default for GameSettings {
     fn default() -> GameSettings {
         GameSettings {
             bottle: None,
+            steam_prefix: true,
             program: None,
             args: Vec::new(),
             slice: Backend::Auto,
@@ -127,29 +133,55 @@ pub fn update_game(
     Ok(game)
 }
 
-/// The game's own settings: a bottle without a prefix. One not saved yet
-/// starts with `runner`.
-pub fn own_bottle(game: &Game, runner: Option<String>) -> Bottle {
-    bottle::load(&bottle::game_id(game.id)).unwrap_or_else(|| new_own_bottle(game, runner))
+/// The game's own settings, in the prefix `settings` choose, and whether
+/// they differ from what is saved. Ones not saved yet start with `runner`.
+fn own_bottle(entry: &Entry, settings: &GameSettings, runner: Option<String>) -> (Bottle, bool) {
+    let id = bottle::game_id(entry.game.id);
+    let (mut bottle, unsaved) = match bottle::load(&id) {
+        Some(bottle) => (bottle, false),
+        None => (new_own_bottle(&entry.game, runner), true),
+    };
+    let moved = use_prefix(&mut bottle, entry, settings);
+    (bottle, unsaved || moved)
 }
 
 fn new_own_bottle(game: &Game, runner: Option<String>) -> Bottle {
-    let mut config = Config::new(&game.name, runner);
-    config.unprefixed = true;
     Bottle {
         id: bottle::game_id(game.id),
         dir: bottle::game_dir(game.id),
-        config,
+        config: Config::new(&game.name, runner),
     }
 }
 
-/// The bottle `game` runs in, as `settings` say; None if they name a
-/// bottle that no longer exists.
-pub fn bottle_for(game: &Game, settings: &GameSettings, runner: Option<String>) -> Option<Bottle> {
-    match &settings.bottle {
-        Some(id) => bottle::load(id),
-        None => Some(own_bottle(game, runner)),
+/// Run the game's own settings in the prefix Rosemary's Steam tool made, if
+/// `settings` want it and there is one, else with no prefix. Returns whether
+/// anything changed.
+fn use_prefix(bottle: &mut Bottle, entry: &Entry, settings: &GameSettings) -> bool {
+    let prefix = entry.steam_prefix.clone().filter(|_| settings.steam_prefix);
+    let unprefixed = prefix.is_none();
+    let config = &mut bottle.config;
+    if config.prefix == prefix && config.unprefixed == unprefixed {
+        return false;
     }
+    config.prefix = prefix;
+    config.unprefixed = unprefixed;
+    true
+}
+
+/// The bottle `entry`'s game runs in, as `settings` say, with the game as
+/// one of its programs, and whether it needs saving. None if `settings`
+/// name a bottle that no longer exists.
+pub fn bottle_for(
+    entry: &Entry,
+    settings: &GameSettings,
+    runner: Option<String>,
+) -> Option<(Bottle, bool)> {
+    let (mut bottle, changed) = match &settings.bottle {
+        Some(id) => (bottle::load(id)?, false),
+        None => own_bottle(entry, settings, runner),
+    };
+    let linked = link(&mut bottle, entry, settings);
+    Some((bottle, changed || linked))
 }
 
 /// Steam's overlay library, and the processors it has code for.
@@ -184,6 +216,8 @@ pub struct Entry {
     pub archs: Vec<Arch>,
     /// The overlay of the Steam installation the game belongs to.
     pub overlay: Option<Overlay>,
+    /// The prefix Rosemary's Steam tool made for the game.
+    pub steam_prefix: Option<PathBuf>,
 }
 
 impl Entry {
@@ -194,11 +228,13 @@ impl Entry {
             .as_deref()
             .map(steam::architectures)
             .unwrap_or_default();
+        let steam_prefix = steam::tool_prefix(&game);
         Entry {
             game,
             program,
             archs,
             overlay,
+            steam_prefix,
         }
     }
 
@@ -228,7 +264,7 @@ pub fn scan() -> Vec<Entry> {
 
 /// Make `entry`'s game one of `bottle`'s programs, started as `settings`
 /// say and told its app id. Returns whether anything changed.
-pub fn link(bottle: &mut Bottle, entry: &Entry, settings: &GameSettings) -> bool {
+fn link(bottle: &mut Bottle, entry: &Entry, settings: &GameSettings) -> bool {
     let Some(program) = &entry.program else {
         return false;
     };
@@ -289,11 +325,13 @@ mod tests {
                 id: 105600,
                 name: "Terraria".into(),
                 dir: "/steam/steamapps/common/Terraria".into(),
+                library: "/steam".into(),
                 root: "/steam".into(),
             },
             program: Some("/g/Terraria.app".into()),
             archs: vec![Arch::X86_64, Arch::Arm64],
             overlay: None,
+            steam_prefix: None,
         }
     }
 
@@ -307,11 +345,31 @@ mod tests {
     }
 
     #[test]
-    fn own_settings_have_no_prefix() {
-        let bottle = new_own_bottle(&entry().game, Some("r".into()));
+    fn own_settings_have_no_prefix_without_a_steam_prefix() {
+        let mut bottle = new_own_bottle(&entry().game, Some("r".into()));
+        assert!(use_prefix(&mut bottle, &entry(), &GameSettings::default()));
         assert!(bottle.config.unprefixed);
         assert_eq!(bottle.id, "@game-105600");
         assert_eq!(bottle.config.runner.as_deref(), Some("r"));
+    }
+
+    #[test]
+    fn own_settings_use_the_steam_prefix_unless_told_not_to() {
+        let pfx = PathBuf::from("/steam/steamapps/compatdata/105600/pfx");
+        let entry = Entry {
+            steam_prefix: Some(pfx.clone()),
+            ..entry()
+        };
+        let mut bottle = new_own_bottle(&entry.game, None);
+        let mut settings = GameSettings::default();
+        assert!(use_prefix(&mut bottle, &entry, &settings));
+        assert!(!bottle.config.unprefixed);
+        assert_eq!(bottle.prefix(), pfx);
+        assert!(!use_prefix(&mut bottle, &entry, &settings));
+
+        settings.steam_prefix = false;
+        assert!(use_prefix(&mut bottle, &entry, &settings));
+        assert!(bottle.config.unprefixed && bottle.config.prefix.is_none());
     }
 
     #[test]

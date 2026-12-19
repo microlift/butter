@@ -108,14 +108,25 @@ installed. Butter only reads Steam's files:
   cached is downloaded from Steam's servers once.
 
 Every game runs under Rosemary, under a keeper like any other program. By
-default it runs with **No Prefix**: settings of its own, kept with the game,
-that are a bottle without a prefix. Rosemary runs it with
-`ROSEMARY_PREFIX=off`, so it sees this computer's files as when Steam starts
-it, and **Rosemary Settings** on the game's page has every option a bottle
+default it runs with settings of its own, kept with the game, that are a
+bottle: **Rosemary Settings** on the game's page has every option a bottle
 has: the runner, backend, Rosemary's emulation tuning, graphics and
-environment variables. A game can run in one of your bottles instead: choose
-one in **Runs In**, or make one with **New Bottle for This Game**, and its
-settings are the bottle's.
+environment variables. Those settings run the game in one of two places:
+
+- **Rosemary's Steam Prefix**, on Linux, if the game has been played through
+  Rosemary's Steam compatibility tool. The tool keeps a prefix for each game
+  in `steamapps/compatdata/<app id>/pfx`, so the game has the same saves and
+  settings in Butter as in Steam. Proton keeps its Wine prefix in that same
+  folder, so it only counts as Rosemary's once Rosemary has finished making a
+  prefix there (it has `.rosemary/state.yaml`). Butter must be able to write
+  to it, which the Flatpak's read-only Steam Integration does not allow.
+  This is the default whenever there is one.
+- **No Prefix** otherwise. Rosemary runs it with `ROSEMARY_PREFIX=off`, so it
+  sees this computer's files as when Steam starts it on a Mac.
+
+A game can run in one of your bottles instead: choose one in **Runs In**, or
+make one with **New Bottle for This Game**, and its settings are the
+bottle's.
 
 Either way the game becomes one of the bottle's programs, tied to its Steam
 app id. A program tied to a Steam app id, which you can also set on any
